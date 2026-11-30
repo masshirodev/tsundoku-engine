@@ -46,6 +46,9 @@ ours.
 | Converted extensions can be kept (`MExtensionServerLoader.convertedJarDir`) | Every load converted the APK with dex2jar again. Set, the converted jar is kept under the APK's SHA-256 and the engine's revision (a newer engine may repair bytecode differently) and reused. Unset, as upstream. The browser target sets it. | could offer |
 | `initApplication` is public, with `mainLooper` and `webView` switches | The browser target starts the engine from its own module and runs no WebView. Both default to on. | no (ours) |
 | The browser target, `:browser` (below) | The engine run in a browser tab by CheerpJ, for tsundoku's web edition. A module of its own that depends on `:server`: the desktop jar has none of it. | no (ours) |
+| The Android target, `android/` (below) | The engine inside tsundoku's Android app, for its edition with no computer. Sources only, compiled by tsundoku's app build; the desktop jar and the browser target have none of it. | no (ours) |
+| `ApkDex.usesWebView`, out of `WebViewSupport` | The Android target asks the same question of the APKs it loads, and `WebViewSupport` is otherwise the desktop's Chromium. `WebViewSupport.usesWebView` still answers, through it. | no (ours) |
+| A source's preference screen is made, listed, read and saved through `PreferenceAccess` | `MihonInvoker` used AndroidCompat's own additions (`PreferenceScreen(context)`, `setSharedPreferences`, `preferences`, `currentValue`, `saveNewValue`), which AndroidX hasn't got. The desktop's `PreferenceAccess` calls them as before; the Android target's does it as Mihon does, with a `PreferenceManager`. | could offer |
 | `docker-compose.yml` publishes `127.0.0.1:8080` and requires `ENGINE_TOKEN` | Upstream's published `8080` on every interface with no token: anyone on the network could load and run an APK. Compose now refuses to start without a token, and the engine, listening on every interface inside the container, is reachable from the host's loopback only. | no |
 | `scripts/test.sh`                                                                      | Runs the Gradle suite in a throwaway JDK container: no JDK on the host, no daemon left running (where another JVM, such as Suwayomi's, runs as the same user, killing "the java processes" is not safe).                                                                                                                                                                                                                                     | no                     |
 
@@ -410,6 +413,58 @@ warm; Firefox 46-71 s cold, 4.9-17.9 s warm.
   stack in CheerpJ is unmeasured.
 - **WebView extensions** fail in a tab, as with `ENGINE_WEBVIEW` off.
 - **Prebuilt extension jars**, to skip dex2jar in the tab.
+
+## The Android target
+
+`android/src/main/kotlin` is the engine inside tsundoku's Android app
+(tsundoku's `doc/ANDROID-EDITION.md`): the extensions run on the phone, with
+no computer. It is sources only, not a Gradle module of this build: tsundoku's
+app build compiles this repository's `server/src/main/kotlin`, the browser
+target's `BrowserEngine`, `BrowserSession` and `Frames`, AndroidCompat's pure
+`WebViewIncidents`, and `android/` together, against the real `android.jar`.
+So the routes, the dispatch (`DalvikHandler`, `MihonInvoker`), the proxies
+and both source APIs are this repository's, unchanged, on every target.
+
+What `android/` holds is what differs on a phone, each a file of the same
+name and API in place of the desktop's, which the app build leaves out:
+
+| File | On the desktop | On Android |
+| ---- | -------------- | ---------- |
+| `mextensionserver/AndroidApplication.kt` (`initApplication`) | `Main.kt`'s: AndroidCompat's Application, a main looper, the Chromium cookie bridge | Injekt's module on the real Application; nothing else to start |
+| `mextensionserver/impl/MExtensionServerLoader.kt` | dex2jar, then a `URLClassLoader` | the APK kept under its SHA-256 (`ApkStore`), marked read-only (Android 14 refuses a writable one), and a `PathClassLoader`, as Mihon loads a private extension |
+| `mextensionserver/impl/PreferenceAccess.kt` | AndroidCompat's preference additions | AndroidX, as Mihon makes a source's screen |
+| `eu/kanade/tachiyomi/network/NetworkHelper.kt` | FlareSolverr, a temp-folder cache | the app's cache folder; the WebView's User-Agent as the default; the desktop's API kept for the dispatch |
+| `eu/kanade/tachiyomi/network/interceptor/UserAgentInterceptor.kt` | the client's User-Agent over the extension's | Mihon's rule: the extension's own stands. A source that checks its own refused the desktop's on a phone |
+| `eu/kanade/tachiyomi/network/interceptor/CloudflareInterceptor.kt` | asks FlareSolverr | passes requests through (extensions refuse a client without one of this name); a WebView solver is not done yet |
+| `eu/kanade/tachiyomi/network/JavaScriptEngine.kt` | quickjs4j | `app.cash.quickjs:quickjs-android`, which extensions also call directly |
+| `eu/kanade/tachiyomi/AppModule.kt`, `BuildConfig.kt` | AndroidCompat's Application; the server's BuildConfig | the real Application; a BuildConfig of its own |
+| `xyz/nulldev/androidcompat/webkit/HeadlessWebView.kt`, `KcefWebViewProvider.kt` | the headless Chromium | stand-ins: on a phone the WebView is the system's, always there |
+| `tsundoku/android/AndroidEngine.kt` | — | `start(application, dataDir, selfOrigin)` and `handle(head, bodyBase64)`: the browser target's `BrowserEngine` on the real Android |
+
+The app build also leaves out what only the desktop has: `Main.kt`,
+`EmbeddedBridge.kt`, `ui/`, the NanoHTTPD listener
+(`MExtensionServerController`), `WebViewSupport`, `BytecodeEditor`,
+`PackageTools` and `App.kt`. Its list is in tsundoku's
+`android/app/build.gradle.kts`.
+
+**What a host has to give extensions** on Android, found by running them
+(tsundoku's `doc/ANDROID-EDITION.md`, "The spike"): OkHttp 5 with its Brotli,
+Zstd, DNS-over-HTTPS and logging modules, jsoup, RxJava 1, Injekt,
+kotlinx.serialization (JSON, its okio streams, ProtoBuf), coroutines,
+androidx.preference, Jackson, NanoHTTPD, QuickJS for Android, kotlin-logging
+with SLF4J's API, and a `minSdk` of at least 24 (26, as Mihon's): below 24 the
+build rewrites library interfaces' default methods and an extension's
+generated serializer fails with `AbstractMethodError`.
+
+**Checked, and how:** compiled by tsundoku's app build; on an Android 14
+emulator, MangaDex loaded, browsed, opened a series and read a chapter
+through tsundoku's own screens, covers through `/image/`. Nothing in this
+repository compiles `android/`, so a change to an API it replaces (the
+loader's, `NetworkHelper`'s, `PreferenceAccess`'s) is caught by tsundoku's
+app build, not here.
+
+**Not done yet:** a Cloudflare solver in a WebView; extensions that drive a
+WebView, untried; anime, untried.
 
 ## Following upstream
 
