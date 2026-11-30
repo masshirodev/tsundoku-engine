@@ -1265,10 +1265,8 @@ object MihonInvoker {
             return preferences
         }
 
-        val screen = PreferenceScreen(context)
         val sourceId = (source as eu.kanade.tachiyomi.animesource.AnimeSource).id
-        val prefs = context.getSharedPreferences("source_$sourceId", 0)
-        screen.setSharedPreferences(prefs)
+        val screen = PreferenceAccess.newScreen(context, "source_$sourceId")
 
         (source as ConfigurableAnimeSource).setupPreferenceScreen(screen)
 
@@ -1283,10 +1281,8 @@ object MihonInvoker {
             return preferences
         }
 
-        val screen = PreferenceScreen(context)
         val sourceId = source.id
-        val prefs = context.getSharedPreferences("source_$sourceId", 0)
-        screen.setSharedPreferences(prefs)
+        val screen = PreferenceAccess.newScreen(context, "source_$sourceId")
 
         (source as eu.kanade.tachiyomi.source.ConfigurableSource).setupPreferenceScreen(screen)
 
@@ -1316,16 +1312,14 @@ object MihonInvoker {
         data: DataBody,
         setup: (PreferenceScreen) -> Unit,
     ): MutableList<Map<String, Any>> {
-        val screen = PreferenceScreen(context)
-        val prefs = context.getSharedPreferences("source_$sourceId", 0)
-        screen.setSharedPreferences(prefs)
+        val screen = PreferenceAccess.newScreen(context, "source_$sourceId")
         setup(screen)
 
         val changedKey = bridgeContext(data)["changedPreferenceKey"]?.toString()
         val changedData = data.preferences?.firstOrNull { it["key"] == changedKey }
         val preference =
             changedKey?.let { key ->
-                screen.preferences.firstOrNull { it.key == key }
+                PreferenceAccess.children(screen).firstOrNull { it.key == key }
             }
         val changedValue = changedData?.let(::preferenceValue)
         if (preference != null && changedValue != null) {
@@ -1344,7 +1338,7 @@ object MihonInvoker {
         // AndroidX asks the listener first. A false result can mean the
         // listener normalized and persisted the value itself.
         if (preference.callChangeListener(changedValue)) {
-            preference.saveNewValue(changedValue)
+            PreferenceAccess.save(preference, changedValue)
         }
     }
 
@@ -1371,8 +1365,7 @@ object MihonInvoker {
         screen: PreferenceScreen,
         preferences: MutableList<Map<String, Any>>,
     ) {
-        for (i in 0 until screen.preferences.size) {
-            val preference = screen.preferences[i]
+        for (preference in PreferenceAccess.children(screen)) {
             when (preference) {
                 is CheckBoxPreference -> {
                     preferences.add(
@@ -1382,7 +1375,7 @@ object MihonInvoker {
                                 mapOf(
                                     "title" to preference.title,
                                     "summary" to (preference.summary ?: ""),
-                                    "value" to preference.currentValue,
+                                    "value" to PreferenceAccess.currentValue(preference),
                                 ),
                         ),
                     )
@@ -1395,7 +1388,7 @@ object MihonInvoker {
                                 mapOf(
                                     "title" to preference.title,
                                     "summary" to (preference.summary ?: ""),
-                                    "value" to preference.currentValue,
+                                    "value" to PreferenceAccess.currentValue(preference),
                                 ),
                         ),
                     )
@@ -1408,8 +1401,8 @@ object MihonInvoker {
                                 mapOf(
                                     "title" to preference.title,
                                     "summary" to (preference.summary ?: ""),
-                                    "value" to preference.currentValue,
-                                    "text" to preference.currentValue,
+                                    "value" to PreferenceAccess.currentValue(preference),
+                                    "text" to PreferenceAccess.currentValue(preference),
                                     "dialogMessage" to preference.getDialogMessage(),
                                     "dialogTitle" to preference.getDialogTitle(),
                                 ),
@@ -1424,7 +1417,7 @@ object MihonInvoker {
                                 mapOf(
                                     "title" to preference.title,
                                     "summary" to (preference.summary ?: ""),
-                                    "valueIndex" to preference.findIndexOfValue(preference.currentValue.toString()),
+                                    "valueIndex" to preference.findIndexOfValue(PreferenceAccess.currentValue(preference).toString()),
                                     "entries" to preference.entries,
                                     "entryValues" to preference.entryValues,
                                 ),
@@ -1439,7 +1432,7 @@ object MihonInvoker {
                                 mapOf(
                                     "title" to preference.title,
                                     "summary" to (preference.summary ?: ""),
-                                    "values" to preference.currentValue,
+                                    "values" to PreferenceAccess.currentValue(preference),
                                     "entries" to preference.entries,
                                     "entryValues" to preference.entryValues,
                                 ),
