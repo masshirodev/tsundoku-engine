@@ -37,6 +37,7 @@ ours.
 | The app-dir argument is the root every engine file goes under                          | `Main` set `ts.server.rootDir`, which nothing reads (`ApplicationRootDir` reads `suwayomi.tachidesk.config.server.rootDir`). The argument was ignored, and preferences (`settings/<source>.xml`) went to Suwayomi's own default folder, `~/.local/share/Tachidesk`, beside a same-user Suwayomi's copies of the same files. | to send |
 | The loader's working folder is made again before each load (`MExtensionServerLoader.workingDir`) | It is created once in the temp folder and kept for the process's life. When something removed it while the server ran (a reaper, someone tidying `/tmp`), every later load and update failed with `extension-<uuid>.apk (No such file or directory)` until a restart, and a client saw each of its extensions fail to load at once. | to send |
 | Request threads have 64 MB stacks (`DeepStackAsyncRunner`)                             | Extensions run on the request thread. Android's regex (ICU) doesn't recurse; the JVM's recurses once per repetition, so a pattern over a whole page overflowed the default 1 MB: a source's extension died with `StackOverflowError` in `Pattern$Loop` and the client saw the connection close. The stack is reserved, not committed. (It looked like a WebView failure; that extension has no WebView code.) | to send |
+| Request bodies are kept in the engine's own temporary files (`EngineTempFiles`), below | NanoHTTPD keeps any body over 1 KB (most `/dalvik` calls, not only an install) in a temporary file and reads it through a memory mapping it never releases. Windows refuses to delete a mapped file until the buffer is collected, so every such request logged a 7-line "could not delete temporary file" trace and left a `NanoHTTPD-*` file in `%TEMP%` for good. Proved on Linux with an injected refusal only; not yet run on Windows. | to send |
 | `shouldOverrideUrlLoading` is asked about navigations only; `isForMainFrame` means the main frame's document | Every resource was put to it, with `isForMainFrame` true for anything the main frame loaded, so an extension's "stay on the site" check cancelled every script and stylesheet from a CDN and the page never ran. Android asks about navigations only, and not about the one `loadUrl` started. | to send |
 | `evaluateJavascript` takes a null callback                                              | Android allows it and extensions pass one (from `onPageFinished`); the Kotlin override was non-null, so it threw before the script ran. | to send |
 | An empty answer after the extension's WebView failed is that failure (`WebViewIncidents`) | An extension waits on its WebView from the request thread; when the WebView fails (none to be had, a page that won't load, the extension's own WebView callback throwing on the looper, where the Looper only logs it), the extension often gives up with an empty list, and the client took "no videos" for an answer. The provider keeps each such incident with the extension's class loader, and a call to that extension that comes back empty after one answers with an error saying what happened. | could offer |
@@ -61,6 +62,48 @@ request's `__mangayomi_bridge_context__` says `preferenceApplyMode:
 replace-present`). A copy kept across restarts would outlive the client's
 change. tsundoku owns every source's values and sends them with every call in
 replace mode, so the engine's copy is only ever this process's.
+
+## Request bodies on Windows
+
+NanoHTTPD 2.3.1's `parseBody` puts a request body over 1 KB
+(`MEMORY_STORE_LIMIT`) in a file from the server's temp-file manager, maps
+it, and reads the body out of the mapping; the `MappedByteBuffer` is a local
+of `parseBody`, so nothing can unmap it, and `DefaultTempFile` also holds a
+stream open on the file until it is deleted. After each request the session
+clears its files. On Linux and macOS the delete succeeds whatever is mapped.
+On Windows a mapped file can't be deleted until the buffer is garbage
+collected, so `DefaultTempFileManager.clear` logged `could not delete file`
+with a 7-line trace on every such request, and the file stayed in `%TEMP%`:
+nothing tried it again. Closing a stream can't fix it, since what holds the
+file is the mapping. (No newer NanoHTTPD release changes this.)
+
+`EngineTempFiles` is the listener's temp-file manager instead
+(`setTempFileManagerFactory`, beside the async runner):
+
+- Its files are named `mextensionserver-body-*.tmp`, in `java.io.tmpdir` as
+  NanoHTTPD's are, and it opens a stream on one only when a multipart upload
+  asks (`open()`); `parseBody` opens the file by its absolute name.
+- A refused delete is expected: the file goes into a process-wide set, quietly
+  (one debug line per process), and is tried again after every later request,
+  by when the buffer has usually been collected.
+- At exit, what is still pending is tried again, then once more after a
+  `System.gc()` (a collected buffer's cleaner unmaps it), for up to 0.5 s; what
+  is left after that is named in one log line. `File.deleteOnExit` is not used:
+  it can't be called once shutdown has begun, and called at each refusal it
+  would keep every name for the process's life. No collection is ever asked
+  for on the request path.
+- A controller's creation sweeps the folder for files with that prefix older
+  than an hour (a file is in use only while its body is parsed, so no running
+  engine, of several sharing the folder, can still need one), which takes
+  whatever an earlier run left.
+- It never touches `NanoHTTPD-*` files: other programs use NanoHTTPD too. Those
+  already left in `%TEMP%` by earlier engines stay there.
+
+On Linux and macOS nothing changes but the files' names: each is deleted
+after its request, as before. **Proved on Linux only**, with the refusal
+injected (`EngineTempFilesTest`); the listener test fails without the hook,
+since the body never reaches the engine's files. A run on Windows has not
+been done ("Not done yet").
 
 ## GitHub Actions
 
@@ -490,6 +533,11 @@ Once a fix marked "to send" is merged upstream, drop our copy in the rebase.
   (tsundoku's `doc/EXTENSION-ENGINE.md` has the case); the Aniyomi
   repositories publish APKs only, so dex2jar stays either way.
 - **The upstream pull requests** for the fixes marked "to send".
+- **Request bodies on Windows**, run there: an engine on Windows, an
+  extension installed (a `/dalvik` body far over 1 KB), and `engine.log` with
+  no `could not delete` line and no `mextensionserver-body-*` file left in
+  `%TEMP%` once the engine has stopped. Only Linux, with the refusal injected,
+  has been run.
 - **Cloudflare through the same browser.** `CloudflareInterceptor` solves a
   challenge through FlareSolverr only. With the WebView running it could solve
   one itself, as Mihon's own interceptor does in its WebView: on a 403/503

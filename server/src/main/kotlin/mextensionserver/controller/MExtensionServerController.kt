@@ -14,10 +14,14 @@ import java.security.MessageDigest
  * server, and the proxies fetch through each source's client and cookies, so
  * anything that can reach the port could drive the engine. Unset (the
  * default, as upstream), nothing changes.
+ *
+ * [tempFiles] holds request bodies while they are parsed: NanoHTTPD's own
+ * can't remove them on Windows ([EngineTempFiles] says why).
  */
 class MExtensionServerController(
     private val bindHost: String? = System.getenv(HOST_ENV)?.takeIf { it.isNotBlank() },
     private val token: String? = System.getenv(TOKEN_ENV)?.takeIf { it.isNotBlank() },
+    private val tempFiles: NanoHTTPD.TempFileManagerFactory = EngineTempFiles(),
 ) {
     companion object {
         const val TOKEN_ENV = "ENGINE_TOKEN"
@@ -73,6 +77,7 @@ class MExtensionServerController(
     ) : NanoHTTPD(bindHost, port) {
         init {
             setAsyncRunner(DeepStackAsyncRunner())
+            setTempFileManagerFactory(tempFiles)
         }
 
         override fun serve(session: IHTTPSession): Response {
