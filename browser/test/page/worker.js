@@ -71,6 +71,86 @@ async function Java_tsundoku_browser_BrowserScripts_evaluateNative(lib, script) 
 	return evaluateInSandbox(script);
 }
 
+// tsundoku.browser.BrowserEngine.deliver: the answer to a submitted call,
+// called from one of the engine's own threads. It settles what the call's
+// submit left waiting and never throws: an id it doesn't know (already
+// answered, or never its own) is ignored.
+let onDeliver = null;
+function Java_tsundoku_browser_BrowserEngine_deliver(lib, id, answer) {
+	try {
+		onDeliver?.(String(id), String(answer));
+	} catch {}
+}
+
+// The client's side of BrowserEngine.submit, as tsundoku's engine worker is
+// to do it: its own queue, a page's call before any waiting cover, and no
+// more calls in flight than the engine has threads, so the engine's own
+// queue (first come, first served) stays empty and this order is the order
+// calls start. It can also hold threads back from covers (`reserve`), so a
+// page's call never waits for a cover to finish. The submits themselves
+// still go into Java one at a time, each awaited: CheerpJ takes one call
+// from JavaScript at a time.
+function submitter(Engine, threads, stats) {
+	const waiting = { pages: [], covers: [] };
+	const answering = new Map();
+	let inFlight = 0;
+	let pumping = false;
+	let nextId = 0;
+	let reserved = 0;
+	onDeliver = (id, answer) => {
+		const call = answering.get(id);
+		if (!call) return;
+		answering.delete(id);
+		inFlight--;
+		call.done(answer);
+		// Not from inside the native: that is a call into Java made while
+		// one of Java's own threads is calling out.
+		setTimeout(pump, 0);
+	};
+	async function pump() {
+		if (pumping) return;
+		pumping = true;
+		try {
+			while (inFlight < threads) {
+				// A cover may not take a thread held back for pages.
+				const call = waiting.pages.shift() ?? (inFlight < threads - reserved ? waiting.covers.shift() : undefined);
+				if (!call) break;
+				const id = `c${++nextId}`;
+				answering.set(id, call);
+				inFlight++;
+				stats.maxInFlight = Math.max(stats.maxInFlight, inFlight);
+				const t = performance.now();
+				let taken;
+				try {
+					taken = String(await Engine.submit(id, call.head, call.body));
+				} catch (e) {
+					taken = JSON.stringify({ error: await text(e) });
+				}
+				stats.submitMs.push(Math.round(performance.now() - t));
+				if (!taken.startsWith('{"ok"')) {
+					// Not taken: there will be no deliver for this id.
+					stats.refused.push(taken.slice(0, 300));
+					answering.delete(id);
+					inFlight--;
+					call.done(`ERR ${taken}`);
+				}
+			}
+		} finally {
+			pumping = false;
+		}
+	}
+	const submit = (head, body, { page = true } = {}) =>
+		new Promise((done) => {
+			(page ? waiting.pages : waiting.covers).push({ head, body, done });
+			void pump();
+		});
+	// How many threads covers leave free for a page's call to start at once.
+	submit.reserve = (n) => {
+		reserved = n;
+	};
+	return submit;
+}
+
 // A Java exception reaching here is a Java object; String() on it throws.
 async function text(e) {
 	try {
@@ -98,7 +178,7 @@ self.onmessage = async ({ data: params }) => {
 		const { walk } = await import('/walk.mjs');
 		const extensions = (await (await fetch('/extensions.json')).json()).filter((e) => !params.only || params.only.includes(e.name));
 		importScripts('https://cjrtnc.leaningtech.com/5.0/loader.js');
-		await mark('cheerpjInit', () => cheerpjInit({ version: 21, natives: { Java_tsundoku_browser_BrowserTransport_fetchNative, Java_tsundoku_browser_BrowserScripts_evaluateNative } }));
+		await mark('cheerpjInit', () => cheerpjInit({ version: 21, natives: { Java_tsundoku_browser_BrowserTransport_fetchNative, Java_tsundoku_browser_BrowserScripts_evaluateNative, Java_tsundoku_browser_BrowserEngine_deliver } }));
 		const lib = await mark('runLibrary', () => cheerpjRunLibrary('/app/engine-browser.jar'));
 		const Engine = await mark('class', () => lib.tsundoku.browser.BrowserEngine);
 		if (params.noLooper) await Engine.setMainLooper(false);
@@ -117,6 +197,18 @@ self.onmessage = async ({ data: params }) => {
 		}
 		const handle = (head, body) => Engine.handle(head, body);
 		await mark('capabilities', () => handle('GET\n/capabilities\n', ''));
+		if (params.probe === 'covers') {
+			// Calls at once (walk.mjs, covers): one extension, the first asked for.
+			const { covers } = await import('/walk.mjs');
+			const ext = extensions[0];
+			const threads = Number(await Engine.threads());
+			const stats = { threads, maxInFlight: 0, submitMs: [], refused: [] };
+			const submit = submitter(Engine, threads, stats);
+			const apk = new Uint8Array(await (await fetch(`/ext/${ext.name}.apk`)).arrayBuffer());
+			results.probe = await covers(handle, submit, ext, apk, log);
+			results.probe.submit = { ...stats, submitMs: { max: Math.max(...stats.submitMs), count: stats.submitMs.length } };
+			throw new Error('probe done');
+		}
 		for (const ext of extensions) {
 			const apk = new Uint8Array(await (await fetch(`/ext/${ext.name}.apk`)).arrayBuffer());
 			const t = performance.now();

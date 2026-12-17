@@ -25,7 +25,11 @@ import java.nio.charset.StandardCharsets
  * and gets the engine's answer back as one; the request goes through the
  * same routes ([EngineRoutes]) a listener's would.
  *
- * Neither method ever throws: a Java exception that reaches JavaScript is a
+ * [submit] runs the same call on a thread of the engine's own and answers
+ * through [deliver] when it is done ([BrowserCalls]), so several calls can
+ * wait on the network at once.
+ *
+ * No method ever throws: a Java exception that reaches JavaScript is a
  * Java object the page can't even print, so every failure comes back as
  * text. There is no bearer token either, since nothing outside the tab can
  * reach the engine.
@@ -124,6 +128,46 @@ object BrowserEngine {
                 "500\n\n"
             }
         }
+
+    /**
+     * [handle] on a thread of the engine's own: queues the call and answers
+     * at once, `{"ok":true}` when it was taken, and its answer, the frame
+     * [handle] would have answered, comes later through [deliver], exactly
+     * once. `{"error":"<text>"}` when it was not taken: then nothing is
+     * delivered for [id]. [id] is the client's own token, any string. Never
+     * throws.
+     *
+     * The client keeps no more calls in flight than [threads]: the pool's
+     * own queue is first come, first served, so whatever order the client
+     * wants (a page's call before a waiting cover) holds only if the client
+     * keeps the calls waiting itself.
+     */
+    @JvmStatic
+    fun submit(
+        id: String?,
+        head: String?,
+        bodyBase64: String?,
+    ): String = BrowserCalls.submit(id, head, bodyBase64)
+
+    /** How many calls [submit] runs at once: the most a client should keep in flight. */
+    @JvmStatic
+    fun threads(): Int = BrowserCalls.THREADS
+
+    /** Tests only: takes answers in place of the native. */
+    @Volatile
+    internal var deliverer: ((id: String, answer: String) -> Unit)? = null
+
+    /**
+     * Implemented in JavaScript (`Java_tsundoku_browser_BrowserEngine_deliver`).
+     * Called from a pool thread with the answer to a [submit]ted call: [id]
+     * as it was given, [answer] a response frame. It must not throw; a throw
+     * is dropped, and there is no second delivery.
+     */
+    @JvmStatic
+    external fun deliver(
+        id: String,
+        answer: String,
+    )
 
     /**
      * The response as NanoHTTPD would put it on the wire, read back into a
