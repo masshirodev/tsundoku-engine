@@ -45,6 +45,9 @@ scripts/test.sh build              # lint, tests and the jar
 
 Its Gradle cache defaults to `${XDG_CACHE_HOME:-~/.cache}/tsundoku-engine/gradle`;
 set `GRADLE_CACHE` to keep it somewhere else. It grows to about a gigabyte.
+Behind a proxy, set `HTTPS_PROXY` (or `https_proxy`) as usual: the container
+then shares the host's network and Gradle, its wrapper and `getAndroid.sh` go
+through the proxy, instead of meeting a network's TLS inspection directly.
 
 ### The browser target
 
