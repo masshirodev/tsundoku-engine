@@ -24,3 +24,6 @@ dist
 
 # Machine-specific agent notes (AGENTS.md is the tracked half)
 AGENTS.local.md
+
+# Scratch an agent keeps beside its work: probes, logs, handoff notes
+temp/
