@@ -282,6 +282,9 @@ reaching JavaScript can't even be printed there, and strings cross cheaply):
 | ---- | --------- | ---- |
 | Java, called by the app | `tsundoku.browser.BrowserEngine.start(String dataDir)`, `start(String dataDir, String selfOrigin)` | Starts the engine once; later calls answer at once. Answers `{"ok":true,"ms":<n>}` or `{"error":"<text>"}`. |
 | Java, called by the app | `tsundoku.browser.BrowserEngine.handle(String head, String bodyBase64)` | One request to the engine, as it would have gone over HTTP. Answers a response frame; any failure is a `500` frame whose body is the stack trace. |
+| Java, called by the app | `tsundoku.browser.BrowserEngine.submit(String id, String head, String bodyBase64)` | The same request, run on one of the engine's own threads ("Calls at once", below). Answers at once: `{"ok":true}` when the call was taken, and then its answer, the frame `handle` would have answered, comes through `deliver` with the same `id`, exactly once; or `{"error":"<text>"}` when it was not taken (no `id` or head, the pool refused it, the JVM out of memory), and then nothing is delivered for that `id`. `id` is the app's own token, any string. |
+| Java, called by the app | `tsundoku.browser.BrowserEngine.threads()` | How many calls `submit` runs at once (4): the most the app should keep in flight. |
+| JavaScript, called by the engine | `static native void deliver(String id, String answer)` in `tsundoku.browser.BrowserEngine` (`Java_tsundoku_browser_BrowserEngine_deliver`) | The answer to a `submit`ted call, called from one of the engine's threads: `id` as it was given, `answer` a response frame. Must not throw; a throw is dropped, and there is no second delivery. |
 | JavaScript, called by the engine | `static native String fetchNative(String head, String bodyBase64)` in `tsundoku.browser.BrowserTransport` (`Java_tsundoku_browser_BrowserTransport_fetchNative`) | Every request the engine makes to a source. Answers a response frame, or `ERR <message>`. |
 | JavaScript, called by the engine | `static native String evaluateNative(String script)` in `tsundoku.browser.BrowserScripts` (`Java_tsundoku_browser_BrowserScripts_evaluateNative`) | An extension's JavaScript (below). Answers `{"value":<JSON>}` (no `value` for `undefined`) or `{"error":"<message>"}`. |
 
@@ -291,7 +294,24 @@ The frames (`Frames.kt`):
   separately, as base64, empty for none;
 - a response is `STATUS\nName: value\n...\n\nBASE64BODY`.
 
-Neither Java method ever throws. `handle` before `start` is a `503` frame.
+No Java method ever throws. `handle` before `start` is a `503` frame, and
+so is the answer `deliver`ed for a call `submit`ted before `start`.
+
+- **`submit` is still one call from JavaScript into Java at a time.** CheerpJ
+  takes one such call at a time, so the app awaits each `submit` before the
+  next (a few milliseconds: it only queues); what runs at once is the calls
+  themselves, on the engine's threads.
+- **The app keeps the order.** The pool's own queue is first come, first
+  served, so a call `submit`ted behind 32 covers waits behind them. The app
+  keeps its own queue (a page's call first, covers after) and keeps no more
+  calls in flight than `threads()`; then the pool's queue stays empty and the
+  app's order is the order calls start.
+- **At most one `/dalvik` call per extension in flight.** The engine runs
+  one extension's `/dalvik` calls one at a time ("Calls at once", below), so
+  a second one waits in Java for the first while holding a thread covers
+  could use, and a series opened then waits behind the page call already
+  running. Give the other threads to `/image/` covers, `/video/` slices and
+  other extensions' calls.
 
 - **`dataDir`** is where the engine's files go: CheerpJ's `/files/` persists
   across visits. Under it, `tmp/` (an APK being converted; a tab has no
@@ -327,6 +347,42 @@ and `Content-Length` are dropped on the way back, since they describe bytes
 that are no longer there. OkHttp's cache needs an https response to carry a
 TLS handshake; it gets a stand-in. `-Dtsundoku.browser.transport=jdk` sends
 the same frames through `HttpURLConnection` instead, for the tests.
+
+### Calls at once
+
+`handle` runs on the thread of the JavaScript call into Java, and CheerpJ
+takes one such call at a time, so a client calling it waits out every round
+trip one after another. But most of a call's time is the network, spent in
+the async native `fetchNative`, where Java waits and does nothing, and
+CheerpJ can run another Java thread meanwhile. So `submit` queues the call
+on a pool of the engine's own threads (`BrowserCalls`) and returns; each
+thread runs `handle` and calls `deliver` with the answer.
+
+- **Four threads, fixed.** CheerpJ runs Java on the page's one WebAssembly
+  thread, so more threads overlap more network waits but add no computing,
+  and every call in flight holds its answer, a whole frame, in memory. Four
+  was chosen before measuring, to keep a browse grid's covers several at a
+  time and still leave a call the app puts first a thread within one call's
+  time; only four was run in the probe ("Checked, and how"), so whether
+  more or fewer would do better is not known. Made on the first `submit`,
+  daemon, so a client that only calls `handle` starts none.
+- **One extension's `/dalvik` calls still run one at a time.** Upstream's
+  `ExtensionInstanceCache` holds a lock per extension instance around each
+  whole call, network included (`useAndGetKey` and `useByKey`), because
+  sources keep pagination cursors and other state on the instance; it is
+  kept on purpose. Such a call takes a pool thread while it waits for that
+  lock. The `/image/` and `/video/` proxies take no such lock, so covers and
+  video slices overlap, and so do calls to different extensions.
+- **64 MB stacks**, the desktop's (`DeepStackAsyncRunner.STACK_BYTES`,
+  internal to `:server`, so repeated in `BrowserCalls`): extensions run on
+  the call's thread, and the JVM's regex recurses once per repetition, so a
+  pattern an extension runs over a whole page overflows the default 1 MB.
+- **Exactly one `deliver` per accepted id.** `handle` never throws, so a
+  failure is a delivered `500` frame; a `deliver` that throws is caught and
+  dropped, not retried (JavaScript has already failed to take the answer; a
+  second attempt would be a second answer to one id), and the thread takes
+  the next call. `submit` never delivers itself: that would be a call from
+  Java into JavaScript while JavaScript's own call into Java still runs.
 
 ### Extensions' JavaScript
 
@@ -419,7 +475,13 @@ read 17-19 MB of it by range.
 transport through a real OkHttp client with the native stood in for, the
 redirect replay, `handle` never throwing (no start, a broken head, a bad
 body, an unknown method), the routes through a frame, a chunked response
-read back whole, and the QuickJs replacement's results.
+read back whole, and the QuickJs replacement's results. `BrowserCallsTest`
+pins `submit`'s contract with the call stood in for: `submit` answers
+before its call finishes; as many calls as `threads()` run at once and one
+more waits for a thread (with a one-thread pool, that test fails); exactly
+one delivery for a failed call, a call before `start` and a good one; a
+`deliver` that throws, or the bare native on the JVM, loses no thread; a
+pool thread runs a deep regular expression.
 
 `browser/test/` is the headless check (its `README.md`): the slim jar in
 CheerpJ in a dedicated worker, in headless Chromium and Firefox, walking real
@@ -442,18 +504,87 @@ Start: CheerpJ ready 0.2-1.0 s, the jar opened 6.3-11.5 s, the engine started
 10.5-28.0 s. A first call to an extension: Chromium 18-32 s cold, 2.9-5.0 s
 warm; Firefox 46-71 s cold, 4.9-17.9 s warm.
 
+**Calls at once** (`--probe=covers`, `browser/test/README.md`): MangaDex
+(`all.mangadex` 1.6.0), 32 `/image/` covers from its popular pages, through
+`handle` one at a time, then 32 others through `submit` with 4 in flight; 16
+series' details each way; and one series' details alone, then asked while 16
+covers run (put ahead of the covers still waiting), once with every thread
+open to covers and once with one held back for page calls. Warm run (the
+second, the extension already converted), cold in brackets; the relay
+reached the sites through this box's HTTPS proxy:
+
+| | Chromium 153 | Firefox 155 |
+| - | - | - |
+| Load average (20 threads) | 8.3-8.7 | 7.6-8.0 |
+| 32 covers, `handle` | 25.5 s (41.2) | 38.2 s (27.2) |
+| 32 covers, `submit` | 32.7 s (38.6) | 28.3 s (15.3) |
+| 16 details, `handle` / `submit` | 13.1 / 13.0 s (14.4 / 12.1) | 19.1 / 12.3 s (14.8 / 12.3) |
+| A series alone, nothing else running | 0.76 s (1.55) | 0.82 s (0.78) |
+| Another series during covers, every thread to covers | 2.8 s (4.6) | 3.3 s (2.0) |
+| The same series again, alone right after | 0.82 s (1.13) | 1.35 s (1.10) |
+| A third series during covers, a thread held back | 4.3 s (1.2) | 3.5 s (2.0) |
+| The same series again, alone right after | 0.83 s (0.94) | 1.07 s (1.12) |
+| A `submit` itself, longest | 53 ms (60) | 167 ms (122) |
+
+What that answers:
+
+- **CheerpJ's threads overlap on network waits, in both browsers.** The
+  relay saw four cover downloads open at once for 31.4 of the pooled
+  batch's 32.7 s in Chromium and 22.7 of 28.3 s in Firefox, and a `submit`
+  made while pool threads were busy in Java was taken every time (85 per
+  run, none refused, no "missing await").
+- **The covers got only as much faster as the network let them**: 1.3-1.8x
+  in Firefox, none in Chromium (1.07x cold, slower warm). Four downloads
+  at once each took about four times as long through the relay (Node's
+  `fetch` through the proxy), so the bytes per second did not grow; the
+  threads were waiting on a pipe that was already full. A real fetcher's
+  network is untested.
+- **Details did not overlap at all**, and could not: all 16 were `/dalvik`
+  calls to one extension, which `ExtensionInstanceCache` runs one at a time
+  ("Calls at once"), so their requests reached the relay one at a time with
+  four in flight. The covers, through `/image/`, take no such lock. Calls
+  spread over two extensions should overlap; that was not run.
+- **A series opened during covers took 3.7-5.7 times as long as a series
+  alone** in the warm runs (2.6-3.0 times cold, except Chromium's
+  held-back case, 0.8 times), even with a thread free for it: the covers'
+  multi-megabyte frames are decoded and encoded in Java on the page's one
+  WebAssembly thread, which the series' call shares. The ratio is against
+  the first row, a different series asked with nothing running; the "again,
+  alone" rows re-ask the series just opened, which a cache may answer. So
+  the card's "about the time it takes alone" is not met with MangaDex's
+  covers on this box. No other `/dalvik` call to the extension was in
+  flight meanwhile; one would add its whole time.
+- 1-6 of the pooled 32 covers came back `404 Image not found`: the relay's
+  Node `fetch` failed ("fetch failed") on a few parallel downloads, and the
+  image proxy answers a failed poster fetch with a 404. The engine and
+  CheerpJ were not at fault; serially there were none.
+
 ### Not done yet
 
 - **Start-up on a quiet machine**, with and without the main looper, and
   where the start's seconds go: the numbers above are upper bounds.
-- **Concurrent calls**: `handle` called again before the last answered
-  (two extensions at once) is untested in CheerpJ.
+- **The client's half of calls at once**, in tsundoku: its engine worker
+  registering `deliver`, sending calls through `submit` and answering each
+  on its `deliver` (or from `submit`'s `{"error":...}`); its queue keeping
+  page calls first with no more in flight than `threads()`; its own browser
+  test; a build carrying this jar.
+- **Calls at once, unanswered**: whether a real fetcher's network gives
+  parallel covers more bytes per second than this box's relay did; how to
+  keep a series opened during covers near its time alone (fewer covers in
+  flight while a page call runs, smaller covers, or less copying of frames
+  in Java). The card's "a series opened during covers" also needs no other
+  `/dalvik` call to the same extension in flight (a next page, a search),
+  since that one holds the extension's lock; the client's queue has to see
+  to it. `handle` called again before the last answered, with no `submit`,
+  is still untested in CheerpJ.
 - **`/video/`**: `handle` reads a whole response into one frame, so a video
   asked for without a bounded `Range` would be held in memory whole. The app
   should ask for bounded ranges; untested.
 - **Deep regular expressions**: on a desktop, request threads have 64 MB
-  stacks (`DeepStackAsyncRunner`); `handle` runs on the caller's thread, whose
-  stack in CheerpJ is unmeasured.
+  stacks (`DeepStackAsyncRunner`). `submit`'s threads ask for 64 MB too;
+  whether CheerpJ honours a Java thread's requested stack size is
+  unmeasured. `handle` still runs on the caller's thread, whose stack in
+  CheerpJ is unmeasured.
 - **WebView extensions** fail in a tab, as with `ENGINE_WEBVIEW` off.
 - **Prebuilt extension jars**, to skip dex2jar in the tab.
 
